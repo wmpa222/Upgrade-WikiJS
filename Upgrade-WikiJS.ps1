@@ -109,17 +109,29 @@ function Assert-ExitCode {
 
 function Wait-ServiceStatus {
     param(
-        [string]$Name,
+        [Parameter(Mandatory = $true)]
+        [string]$ServiceName,
+
+        [Parameter(Mandatory = $true)]
         [System.ServiceProcess.ServiceControllerStatus]$Status
     )
 
-    $Service = Get-Service -Name $Name -ErrorAction Stop
+    Write-Info "Waiting for service '$ServiceName' to reach '$Status'..."
+
+    if ([string]::IsNullOrWhiteSpace($ServiceName)) {
+        throw "Wait-ServiceStatus received an empty service name."
+    }
+
+    $Service = Get-Service -Name $ServiceName -ErrorAction Stop
 
     $Service.WaitForStatus(
         $Status,
         [TimeSpan]::FromSeconds(60)
     )
+
+    Write-Success "Service '$ServiceName' is now $Status"
 }
+
 
 function Test-ConfigFile {
     param([string]$Path)
@@ -191,50 +203,171 @@ function Grant-ServicePermissions {
     Write-Info "Account: $ServiceAccount"
     Write-Info "Directory: $Path"
 
-    # Built-in service accounts have well-known identities.
-    # For custom accounts, use the configured account name.
-
-    $Account = switch -Regex ($ServiceAccount) {
-        '^(LocalSystem|NT AUTHORITY\\SYSTEM)$' {
-            'SYSTEM'
-            break
-        }
-        '^(NT AUTHORITY\\LocalService)$' {
-            'LOCAL SERVICE'
-            break
-        }
-        '^(NT AUTHORITY\\NetworkService)$' {
-            'NETWORK SERVICE'
-            break
-        }
-        default {
-            $ServiceAccount
-        }
+    if ($ServiceAccount -in @(
+        "LocalSystem",
+        "NT AUTHORITY\SYSTEM"
+    )) {
+        Write-Success "Service runs as LocalSystem."
+        Write-Info "Skipping recursive permission changes."
+        return
     }
 
-    # Resolve account to SID to avoid localization issues.
+    Write-Info "Granting service account access..."
 
-    $Identity = New-Object System.Security.Principal.NTAccount($Account)
+    $Identity = New-Object System.Security.Principal.NTAccount($ServiceAccount)
 
     $SID = $Identity.Translate(
         [System.Security.Principal.SecurityIdentifier]
     ).Value
 
-    Write-Info "Resolved service SID: $SID"
-
-    # Grant Modify to the configured service identity.
-    # (OI)(CI) applies to files and subdirectories.
-    # /T applies to existing files in the staged installation.
-    #
-    # Do not grant Everyone or Users full control.
-
     $Permission = "*${SID}:(OI)(CI)M"
 
-    & icacls.exe $Path /grant $Permission /T /Q
+    # Apply inheritable permissions to the root directory.
+    # Existing children are not modified recursively.
+    & icacls.exe $Path /grant $Permission
 
-    Assert-ExitCode "Permission configuration" $LASTEXITCODE
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to configure permissions."
+    }
 
-    Write-Success "Service account has Modify permissions"
+    Write-Success "Permissions configured"
+}
+
+function Show-WikiJSDiagnostics {
+    param(
+        [string]$ServiceName = "WikiJS",
+        [string]$WikiPath = "C:\wiki3",
+        [datetime]$Since = (Get-Date).AddMinutes(-10)
+    )
+
+    if ([string]::IsNullOrWhiteSpace($ServiceName)) {
+        $ServiceName = "WikiJS"
+    }
+
+    Write-Step "DIAGNOSTICS - Investigating Wiki.js startup failure"
+
+    # --------------------------------------------------------
+    # Service status
+    # --------------------------------------------------------
+
+    Write-Host "`n--- Windows Service ---" -ForegroundColor Yellow
+
+    Get-Service -Name $ServiceName -ErrorAction SilentlyContinue |
+        Format-List Name, DisplayName, Status
+
+    # --------------------------------------------------------
+    # NSSM configuration
+    # --------------------------------------------------------
+
+    Write-Host "`n--- NSSM Configuration ---" -ForegroundColor Yellow
+
+    foreach ($Setting in @(
+        "Application",
+        "AppDirectory",
+        "AppParameters",
+        "ObjectName",
+        "AppStdout",
+        "AppStderr"
+    )) {
+
+        Write-Host "${Setting}: " -NoNewline
+
+        & nssm.exe get $ServiceName $Setting
+
+    }
+
+    # --------------------------------------------------------
+    # Node.js processes
+    # --------------------------------------------------------
+
+    Write-Host "`n--- Running Node.js Processes ---" -ForegroundColor Yellow
+
+    Get-CimInstance Win32_Process |
+        Where-Object {
+            $_.Name -eq "node.exe"
+        } |
+        Select-Object ProcessId, ParentProcessId, CommandLine |
+        Format-List
+
+    # --------------------------------------------------------
+    # Windows Application Event Log
+    # --------------------------------------------------------
+
+    Write-Host "`n--- Recent NSSM Events ---" -ForegroundColor Yellow
+
+    Get-WinEvent -FilterHashtable @{
+        LogName = "Application"
+        StartTime = $Since
+    } -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.ProviderName -eq "nssm" -and
+            $_.Message -match [regex]::Escape($ServiceName)
+        } |
+        Select-Object -First 20 TimeCreated, Id, Message |
+        Format-List
+
+    # --------------------------------------------------------
+    # Windows Service Control Manager Events
+    # --------------------------------------------------------
+
+    Write-Host "`n--- Windows Service Errors ---" -ForegroundColor Yellow
+
+    Get-WinEvent -FilterHashtable @{
+        LogName = "System"
+        StartTime = $Since
+    } -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.ProviderName -eq "Service Control Manager" -and
+            $_.Message -match [regex]::Escape($ServiceName)
+        } |
+        Select-Object -First 15 TimeCreated, Id, Message |
+        Format-List
+
+    # --------------------------------------------------------
+    # Wiki.js Logs
+    # --------------------------------------------------------
+
+    Write-Host "`n--- Wiki.js Application Logs ---" -ForegroundColor Yellow
+
+    $LogDirectories = @(
+        (Join-Path $WikiPath "logs"),
+        "C:\WikiJS-Logs"
+    )
+
+    foreach ($Directory in $LogDirectories) {
+
+        if (!(Test-Path -LiteralPath $Directory)) {
+            continue
+        }
+
+        Write-Host "`nChecking $Directory" -ForegroundColor Cyan
+
+        $Logs = Get-ChildItem `
+            -LiteralPath $Directory `
+            -File `
+            -Filter "*.log" |
+            Where-Object {
+                $_.LastWriteTime -ge $Since
+            } |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 5
+
+        foreach ($Log in $Logs) {
+
+            Write-Host ""
+            Write-Host "FILE: $($Log.FullName)" -ForegroundColor Cyan
+            Write-Host "SIZE: $($Log.Length) bytes"
+            Write-Host "MODIFIED: $($Log.LastWriteTime)"
+            Write-Host "----------------------------------------"
+
+            Get-Content -LiteralPath $Log.FullName -Tail 80
+
+        }
+
+    }
+
+    Write-Host ""
+    Write-Host "========== END DIAGNOSTICS ==========" -ForegroundColor Cyan
 }
 
 # ============================================================
@@ -454,9 +587,7 @@ try {
 
     Stop-Service -Name $ServiceName -ErrorAction Stop
 
-    Wait-ServiceStatus `
-        -Name $ServiceName `
-        -Status Stopped
+ Wait-ServiceStatus -ServiceName "WikiJS" -Status Stopped
 
     $ServiceStopped = $true
 
@@ -609,32 +740,33 @@ Write-Success "New installation deployed"
 # Verify configuration
 Test-ConfigFile "$WikiPath\config.yml"
 
-    # --------------------------------------------------------
-    # STEP 10 - START SERVICE
-    # --------------------------------------------------------
+# --------------------------------------------------------
+# STEP 10 - START SERVICE
+# --------------------------------------------------------
 
-    Write-Step "10/10 - Starting Wiki.js service"
+Write-Step "10/10 - Starting Wiki.js service"
 
-    Write-Info "Starting $ServiceName..."
+Write-Info "Starting $ServiceName..."
 
-    Start-Service -Name $ServiceName -ErrorAction Stop
+$StartupAttemptTime = (Get-Date).AddSeconds(-5)
 
-    Wait-ServiceStatus `
-        -Name $ng
+Start-Service -Name $ServiceName -ErrorAction Stop
 
-    Write-Info "Waiting 10 seconds for startup..."
+Wait-ServiceStatus -ServiceName $ServiceName -Status Running
 
-    Start-Sleep -Seconds 10
+Write-Info "Waiting 10 seconds for startup..."
 
-    $Service = Get-Service -Name $ServiceName
+Start-Sleep -Seconds 10
 
-    if ($Service.Status -ne "Running") {
-        throw "Wiki.js service did not remain running."
-    }
+$Service = Get-Service -Name $ServiceName -ErrorAction Stop
 
-    $ServiceStopped = $false
+if ($Service.Status -ne "Running") {
+    throw "Wiki.js service did not remain running."
+}
 
-    Write-Success "Wiki.js service is running"
+$ServiceStopped = $false
+
+Write-Success "Wiki.js service is running"
 
     # --------------------------------------------------------
     # COMPLETE
@@ -681,6 +813,37 @@ catch {
     Write-Host ""
     Write-Host "Error: $($_.Exception.Message)" -ForegroundColor Red
 
+        # --------------------------------------------------------
+    # DIAGNOSTICS BEFORE ROLLBACK
+    # --------------------------------------------------------
+
+    Write-Host ""
+    Write-Host "Collecting startup diagnostics before rollback..." -ForegroundColor Yellow
+
+    try {
+
+        if ($StartupAttemptTime) {
+            $DiagnosticStart = $StartupAttemptTime
+        }
+        else {
+            $DiagnosticStart = (Get-Date).AddMinutes(-10)
+        }
+
+       Show-WikiJSDiagnostics `
+    -ServiceName "WikiJS" `
+    -WikiPath "C:\wiki3" `
+    -Since $DiagnosticStart
+
+    }
+    catch {
+
+        Write-Warning "Diagnostic collection encountered an error: $($_.Exception.Message)"
+
+    }
+
+    Write-Host ""
+    Write-Host "Diagnostics complete. Beginning automatic rollback..." -ForegroundColor Yellow
+
     # --------------------------------------------------------
     # ROLLBACK
     # --------------------------------------------------------
@@ -699,9 +862,7 @@ catch {
 
                 Stop-Service -Name $ServiceName -ErrorAction Stop
 
-                Wait-ServiceStatus `
-                    -Name $ServiceName `
-                    -Status Stopped
+               Wait-ServiceStatus -ServiceName "WikiJS" -Status Stopped
 
             }
 
